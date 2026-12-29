@@ -1,0 +1,503 @@
+diff --git a/README.md b/README.md
+index 9729f22..c8aab6e 100644
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # Gas Raft Gang
+ 
+-Online co-op raft game for 1 to 4 players. Node server, WebSockets, Three.js client.
++Online co-op raft game for 2 to 4 players. Node server, WebSockets, Three.js client.
+ 
+ ## Run it
+ Needs Node 18 or newer.
+@@ -10,8 +10,8 @@ Needs Node 18 or newer.
+ 
+ Open http://localhost:3000, create a room, and send friends the invite link.
+ 
+-Controls: hold your seat button (Q, P, Z, M) to push or brake. Move inside your quarter
+-with the arrow buttons, or A/D and the arrow keys (these move all your riders).
++Needs 2 to 4 players, one rider each. Hold FART (or Space) to push (first two seats)
++or brake (the others). The raft has one section per player. Drag the slider (or use A/D, arrow keys) to move in your quarter.
+ The further out a rider stands, the harder their push turns the raft.
+ On the same Wi-Fi they use your computer's LAN address in place of `localhost`.
+ 
+diff --git a/game.js b/game.js
+index e20c0da..1be65ef 100644
+--- a/game.js
++++ b/game.js
+@@ -1,27 +1,41 @@
+ // Raft physics. Runs only on the server, so every player sees the same raft.
+-// Each rider stands in one quarter of the round raft: [left/right, back/front].
+-const QUARTER = [[-1, 1], [1, 1], [-1, -1], [1, -1]];
++// The raft has one section per player (at least two). Angles are measured from the back
++// of the raft. Each entry is [angle at slider left, angle at slider right] for a seat.
++// Seats 0 and 1 are at the back and push; seats 2 and 3 are in front and brake.
++const PI = Math.PI;
++const LAYOUTS = {
++  2: [[-1.23, -0.34], [0.34, 1.23]],
++  3: [[-1.57, -0.34], [0.34, 1.57], [PI + 0.7, PI - 0.7]],
++  4: [[-1.23, -0.34], [0.34, 1.23], [PI + 1.23, PI + 0.34], [PI - 0.34, PI - 1.23]],
++};
++const layout = (players) => LAYOUTS[Math.max(2, Math.min(4, players))];
+ const STAND = 1.65;                 // distance of a rider from the centre
+-const MIN_PHI = 0.34, MAX_PHI = 1.23; // how close a rider can get to each divider
+ const RAFT_R = 2.2;
+ 
+-function seatPos(seat, phi) {
+-  const [sx, sz] = QUARTER[seat];
+-  return [sx * STAND * Math.sin(phi), sz * STAND * Math.cos(phi)];
+-}
++const seatPos = (phi) => [STAND * Math.sin(phi), STAND * Math.cos(phi)];
+ 
+-// Slides riders around their own quarter. dirs: -1 left, 0 still, 1 right.
+-function move(S, dirs, dt) {
+-  QUARTER.forEach(([sx], i) => {
+-    S.phi[i] = Math.max(MIN_PHI, Math.min(MAX_PHI, S.phi[i] + dirs[i] * sx * 1.4 * dt));
++// Walks each rider towards their slider position: 0 = screen left, 1 = screen right,
++// null = stay put. Returns true if anyone moved.
++function move(S, targets, dt, players) {
++  let moved = false;
++  layout(players).forEach(([left, right], i) => {
++    if (targets[i] == null) return;
++    const goal = left + targets[i] * (right - left);
++    const gap = goal - S.phi[i];
++    if (!gap) return;
++    S.phi[i] = Math.abs(gap) <= 1.4 * dt ? goal : S.phi[i] + Math.sign(gap) * 1.4 * dt;
++    moved = true;
+   });
++  return moved;
+ }
+ const ROCKS = [[-3, -22, 2.2], [4, -42, 2.6]];
+ const FINISH_Z = -85;
+ 
+-function newState() {
++function newState(players = 2) {
++  const seats = layout(players);
++  const phi = [0, 1, 2, 3].map((i) => (seats[i] ? (seats[i][0] + seats[i][1]) / 2 : 0));
+   return { x: 0, z: 0, a: 0, vx: 0, vz: 0, w: 0, p: 0, pv: 0, r: 0, rv: 0,
+-    t: 0, hits: 0, time: 0, gas: [1, 1, 1, 1], phi: [0.79, 0.79, 0.79, 0.79], firing: [false, false, false, false] };
++    t: 0, hits: 0, time: 0, gas: [1, 1, 1, 1], phi, firing: [false, false, false, false] };
+ }
+ 
+ function hit(S, cx, cz, min) {
+@@ -39,12 +53,12 @@ function hit(S, cx, cz, min) {
+ function step(S, held, dt) {
+   S.time += dt; S.t += dt;
+   let tp = 0, tr = 0;
+-  QUARTER.forEach((_, i) => {
+-    const [x, z] = seatPos(i, S.phi[i]);
++  S.phi.forEach((phi, i) => {
++    const [x, z] = seatPos(phi);
+     S.firing[i] = !!held[i] && S.gas[i] > 0.02;
+     if (S.firing[i]) {
+       S.gas[i] -= dt * 0.4;
+-      const f = z > 0 ? 4.5 : -2.8;
++      const f = i < 2 ? 4.5 : -2.8;
+       S.vx += Math.sin(S.a) * f * dt; S.vz -= Math.cos(S.a) * f * dt;
+       S.w -= (x / 1.2) * 0.7 * dt; // further out turns harder
+       tp -= z * 0.06; tr += x * 0.07;
+@@ -66,4 +80,4 @@ function step(S, held, dt) {
+   return S.z < FINISH_Z;
+ }
+ 
+-module.exports = { newState, step, move, seatPos };
++module.exports = { newState, step, move, seatPos, layout };
+diff --git a/public/client.js b/public/client.js
+index 7e9eadd..362f1ca 100644
+--- a/public/client.js
++++ b/public/client.js
+@@ -1,8 +1,11 @@
+ const $ = (id) => document.getElementById(id), T = THREE;
+-const COL = ['#ff8a5c', '#ffd84d', '#c99bff', '#7ee081'], KEYS = ['q', 'p', 'z', 'm'];
+-const QUARTER = [[-1, 1], [1, 1], [-1, -1], [1, -1]]; // must match game.js
+-const seatPos = (i, phi) => [QUARTER[i][0] * 1.65 * Math.sin(phi), QUARTER[i][1] * 1.65 * Math.cos(phi)];
+-const PLACE = ['back left', 'back right', 'front left', 'front right'];
++const COL = ['#ff8a5c', '#ffd84d', '#c99bff', '#7ee081'];
++const seatPos = (phi) => [1.65 * Math.sin(phi), 1.65 * Math.cos(phi)]; // must match game.js
++const PLACES = {
++  2: ['left', 'right'],
++  3: ['back left', 'back right', 'front'],
++  4: ['back left', 'back right', 'front left', 'front right'],
++};
+ 
+ // ---------- Scene ----------
+ const R = new T.WebGLRenderer({ antialias: true });
+@@ -44,9 +47,18 @@ for (let i = -4; i <= 4; i++) {
+ }
+ const rim = mesh(new T.TorusGeometry(2.3, 0.14, 8, 48), '#d8c08a', 0, 0.12, 0, deck);
+ rim.rotation.x = Math.PI / 2;
+-mesh(box(4.5, 0.4, 0.14), '#e8d3a0', 0, 0.42, 0, deck);
+-mesh(box(0.14, 0.4, 4.5), '#e8d3a0', 0, 0.42, 0, deck);
+-const riders = QUARTER.map((_, i) => {
++// Dividers: one section per player, redrawn when the number of players changes.
++const walls = new T.Group(); deck.add(walls);
++function setSections(n) {
++  walls.children.slice().forEach((w) => { walls.remove(w); w.geometry.dispose(); w.material.dispose(); });
++  for (let i = 0; i < n; i++) {
++    const a = i * 2 * Math.PI / n;
++    const w = mesh(box(0.14, 0.4, 2.25), '#e8d3a0', Math.sin(a) * 1.125, 0.42, Math.cos(a) * 1.125, walls);
++    w.rotation.y = a;
++  }
++}
++setSections(4);
++const riders = COL.map((_, i) => {
+   const g = new T.Group(); g.position.y = 0.3; deck.add(g);
+   const dark = '#14141c';
+   mesh(new T.CylinderGeometry(0.28, 0.45, 1, 12), dark, 0, 0.55, 0, g);
+@@ -99,7 +111,7 @@ function connect() {
+ }
+ 
+ function onState(m) {
+-  if (m.phase !== latest.phase && m.phase === 'waiting') { snaps = []; releaseAll(); }
++  if (m.phase !== latest.phase && m.phase === 'waiting') { snaps = []; releaseAll(); $('slider').value = 50; }
+   latest = m;
+   snaps.push({ at: performance.now(), s: m });
+   if (snaps.length > 30) snaps.shift();
+@@ -148,17 +160,16 @@ $('invite').onclick = async () => {
+ 
+ function enterRoom(m) {
+   releaseAll();
++  $('slider').value = 50;
+   room = m;
++  const n = Math.max(2, m.players.length);
++  setSections(n);
+   $('lobby').hidden = true; $('ui').hidden = false;
+   document.activeElement.blur();
+   history.replaceState(null, '', '/?room=' + m.code);
+   $('roomline').textContent = 'Room ' + m.code + ' · ' + m.players.join(', ') + ' (' + m.players.length + '/4)';
+-  btn.forEach((b, i) => {
+-    const mine = m.owners[i] === m.you;
+-    b.disabled = !mine;
+-    arrows[i].forEach((arrow) => { arrow.disabled = !mine; });
+-    b.textContent = (mine ? 'You' : m.players[m.owners[i]]) + ', ' + PLACE[i] + (mine ? ' (' + KEYS[i].toUpperCase() + ')' : '');
+-  });
++  $('controls').style.setProperty('--c', COL[m.you]);
++  $('fart').textContent = 'FART (' + PLACES[n][m.you] + (m.you < 2 ? ', push)' : ', brake)');
+   updateHud();
+ }
+ 
+@@ -175,9 +186,11 @@ function updateHud() {
+   const s = latest;
+   $('start').hidden = s.phase !== 'waiting';
+   $('re').hidden = s.phase === 'waiting';
+-  $('info').textContent = s.phase === 'waiting' ? 'Back seats push, front seats brake. Move with the arrows, then press Start.'
+-    : s.phase === 'done' ? 'Finished with ' + s.hits + ' crashes. Press Restart to go again.'
+-    : 'Back seats push, front seats brake.';
++  $('start').disabled = room.players.length < 2;
++  const role = room.you < 2 ? 'You push.' : 'You brake.';
++  $('info').textContent = s.phase === 'done' ? 'Finished with ' + s.hits + ' crashes. Press Restart to go again.'
++    : s.phase === 'waiting' && room.players.length < 2 ? 'Waiting for at least one more player.'
++    : role + ' Slide to move on the raft.';
+   $('time').textContent = s.t.toFixed(1) + ' s, ' + Math.max(0, Math.round(85 + s.z)) + ' m to go';
+ }
+ 
+@@ -194,75 +207,40 @@ async function loadBoard() {
+ }
+ 
+ // ---------- Controls ----------
+-const held = [false, false, false, false];
+-function press(i, down) {
+-  if (down && (!room || btn[i].disabled)) return;
+-  if (held[i] === down) return;
+-  held[i] = down;
+-  btn[i].classList.toggle('on', down);
+-  send({ type: 'press', seat: i, down });
++const fart = $('fart'), slider = $('slider');
++let held = false;
++function press(down) {
++  if ((down && !room) || held === down) return;
++  held = down;
++  fart.classList.toggle('on', down);
++  send({ type: 'press', down });
+ }
+-// Sideways movement comes from the on-screen arrows (one rider) or the keyboard (all your riders).
+-const touch = [[false, false], [false, false], [false, false], [false, false]];
+-const moveKeys = new Set();
+-const sent = [0, 0, 0, 0];
+-function updateMove() {
+-  const keyLeft = moveKeys.has('a') || moveKeys.has('arrowleft');
+-  const keyRight = moveKeys.has('d') || moveKeys.has('arrowright');
+-  sent.forEach((old, i) => {
+-    const mine = room && !btn[i].disabled;
+-    const dir = mine ? Number(touch[i][1] || keyRight) - Number(touch[i][0] || keyLeft) : 0;
+-    if (dir === old) return;
+-    sent[i] = dir;
+-    send({ type: 'move', seat: i, dir });
+-  });
++const releaseAll = () => press(false);
++fart.onpointerdown = (e) => { fart.setPointerCapture(e.pointerId); press(true); };
++fart.onpointerup = fart.onpointercancel = fart.onlostpointercapture = releaseAll;
++fart.oncontextmenu = (e) => e.preventDefault();
++
++// The slider is driven by pointer events, so it works while another finger holds FART.
++function slide(value) {
++  slider.value = value;
++  send({ type: 'slide', pos: slider.value / 100 });
+ }
+-function releaseAll() {
+-  held.forEach((_, i) => press(i, false));
+-  moveKeys.clear();
+-  touch.forEach((t) => t.fill(false));
+-  arrows.flat().forEach((b) => b.classList.remove('on'));
+-  updateMove();
++function drag(e) {
++  const r = slider.getBoundingClientRect();
++  slide(Math.max(0, Math.min(100, (e.clientX - r.left) / r.width * 100)));
+ }
++slider.onpointerdown = (e) => { e.preventDefault(); slider.setPointerCapture(e.pointerId); drag(e); };
++slider.onpointermove = (e) => { if (slider.hasPointerCapture(e.pointerId)) drag(e); };
++slider.oninput = () => slide(slider.value);
+ 
+-function holdButton(el, set) {
+-  el.onpointerdown = (e) => { if (el.disabled) return; el.setPointerCapture(e.pointerId); set(true); };
+-  el.onpointerup = el.onpointercancel = el.onlostpointercapture = () => set(false);
+-  el.oncontextmenu = (e) => e.preventDefault();
+-}
+-const arrows = [];
+-const btn = COL.map((c, i) => {
+-  const pad = document.createElement('div');
+-  pad.className = 'pad';
+-  pad.style.setProperty('--c', c);
+-  const [left, b, right] = ['\u25C0', '', '\u25B6'].map((text) => {
+-    const el = document.createElement('button');
+-    el.textContent = text;
+-    pad.append(el);
+-    return el;
+-  });
+-  left.setAttribute('aria-label', 'Move ' + PLACE[i] + ' rider left');
+-  right.setAttribute('aria-label', 'Move ' + PLACE[i] + ' rider right');
+-  holdButton(b, (down) => press(i, down));
+-  [left, right].forEach((el, side) => holdButton(el, (down) => {
+-    touch[i][side] = down;
+-    el.classList.toggle('on', down);
+-    updateMove();
+-  }));
+-  arrows.push([left, right]);
+-  $('pads').append(pad);
+-  return b;
+-});
++// Keyboard: space farts, A/D or the arrow keys move.
+ for (const [ev, down] of [['keydown', true], ['keyup', false]]) {
+   addEventListener(ev, (e) => {
+-    if (e.target.tagName === 'INPUT') return;
++    if (!room || e.target.tagName === 'INPUT' && e.target !== slider) return;
+     const key = e.key.toLowerCase();
+-    const i = KEYS.indexOf(key);
+-    if (i >= 0) press(i, down);
+-    else if (['a', 'd', 'arrowleft', 'arrowright'].includes(key)) {
+-      if (down) moveKeys.add(key); else moveKeys.delete(key);
+-      updateMove();
+-    }
++    if (key === ' ') { e.preventDefault(); press(down); return; }
++    const step = { a: -8, arrowleft: -8, d: 8, arrowright: 8 }[key];
++    if (step && down) { e.preventDefault(); slide(Number(slider.value) + step); }
+   });
+ }
+ addEventListener('blur', releaseAll);
+@@ -280,10 +258,11 @@ function loop(now) {
+   raft.rotation.y = -S.a;
+   deck.rotation.set(S.p + Math.sin(idle * 1.1) * 0.02, 0, S.r + Math.sin(idle * 1.4) * 0.025);
+   riders.forEach((g, i) => {
+-    const [x, z] = seatPos(i, S.phi[i]);
++    const [x, z] = seatPos(S.phi[i]);
++    g.visible = !!(room && room.seats[i]);
+     g.position.x = x; g.position.z = z;
+     g.scale.y = S.firing[i] ? 0.8 : 1;
+-    btn[i].style.opacity = 0.45 + 0.55 * Math.max(0, S.gas[i]);
++    if (room && i === room.you) fart.style.opacity = 0.45 + 0.55 * Math.max(0, S.gas[i]);
+     cool[i] -= dt;
+     if (!S.firing[i] || cool[i] > 0) return;
+     cool[i] = 0.16;
+diff --git a/public/index.html b/public/index.html
+index 60326a4..0595cd7 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -11,8 +11,9 @@ body{position:relative}canvas{position:absolute;inset:0}
+ #ui{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:space-between;align-items:center;pointer-events:none;padding:calc(8px + env(safe-area-inset-top,0px)) 8px calc(8px + env(safe-area-inset-bottom,0px))}
+ #top{text-align:center;text-shadow:0 1px 3px #000;font-weight:700}
+ #bottom{width:100%;max-width:460px}
+-#pads{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+-.pad{display:grid;grid-template-columns:40px 1fr 40px;gap:3px}
++#controls{display:flex;flex-direction:column;gap:10px}
++#slider{pointer-events:auto;width:100%;height:48px;margin:0;padding:0;touch-action:none;accent-color:var(--c,#fff)}
++#fart{width:100%;padding:28px;font-size:22px}
+ button{pointer-events:auto;font:700 15px system-ui,sans-serif;border:0;border-radius:12px;padding:14px 8px;touch-action:none;user-select:none;-webkit-user-select:none;background:var(--c,#fff);color:#111;cursor:pointer}
+ button.on{outline:4px solid #fff}
+ button:disabled{cursor:default;filter:saturate(.35)}
+@@ -36,7 +37,10 @@ input{font:700 16px system-ui,sans-serif;border:0;border-radius:12px;padding:12p
+     <div id="time"></div>
+     <div class="bar"><button id="start">Start</button><button id="re">Restart</button><button id="invite">Copy invite link</button><button id="leave">Leave</button></div>
+   </div>
+-  <div id="bottom"><div id="pads"></div></div>
++  <div id="bottom"><div id="controls">
++      <input id="slider" type="range" min="0" max="100" value="50" aria-label="Your position on the raft">
++      <button id="fart">FART</button>
++    </div></div>
+ </div>
+ <div id="lobby">
+   <div id="card">
+diff --git a/server.js b/server.js
+index 1c572c2..ab8c5ff 100644
+--- a/server.js
++++ b/server.js
+@@ -34,17 +34,21 @@ const server = http.createServer((req, res) => {
+ const send = (ws, msg) => { if (ws.readyState === 1) ws.send(JSON.stringify(msg)); };
+ const broadcast = (room, msg) => room.players.forEach((p) => send(p.ws, msg));
+ 
+-// Seats are shared out between whoever is in the room: one player gets all four,
+-// two get two each (one back, one front), four get one each.
+-const owner = (room, seat) => room.players[seat % room.players.length];
++// One rider per player, in join order. When the number of players changes, seats close up
++// and everyone goes back to the middle of their new section.
++const owner = (room, seat) => room.players.find((p) => p.seat === seat);
+ 
+-const letGo = (p) => { p.held.fill(false); p.dir.fill(0); };
++const letGo = (p) => { p.held = false; };
++
++function reseat(room) {
++  room.players.forEach((p, i) => { p.seat = i; p.held = false; p.target = null; });
++  room.state.phi = game.newState(room.players.length).phi;
++}
+ 
+ function sendRoom(room) {
+-  const names = room.players.map((p) => p.name);
+-  room.players.forEach((p, i) => send(p.ws, {
+-    type: 'room', code: room.code, you: i, players: names,
+-    owners: [0, 1, 2, 3].map((s) => s % names.length),
++  const seats = [0, 1, 2, 3].map((s) => (owner(room, s) || {}).name || null);
++  room.players.forEach((p) => send(p.ws, {
++    type: 'room', code: room.code, you: p.seat, seats, players: room.players.map((q) => q.name),
+   }));
+ }
+ 
+@@ -59,9 +63,9 @@ function snapshot(room) {
+ }
+ 
+ function restart(room, phase) {
+-  room.state = game.newState();
++  room.state = game.newState(room.players.length);
+   room.phase = phase;
+-  room.players.forEach(letGo);
++  room.players.forEach((p) => { letGo(p); p.target = null; });
+ }
+ 
+ function newCode() {
+@@ -88,11 +92,7 @@ wss.on('connection', (ws) => {
+     if (!room) return;
+     room.players.splice(room.players.indexOf(player), 1);
+     if (!room.players.length) rooms.delete(room.code);
+-    else {
+-      // Seats move when someone leaves, so let go of every button.
+-      room.players.forEach(letGo);
+-      sendRoom(room);
+-    }
++    else { reseat(room); sendRoom(room); broadcast(room, snapshot(room)); }
+     room = player = null;
+   }
+ 
+@@ -115,20 +115,18 @@ wss.on('connection', (ws) => {
+         if (target.players.length >= 4) return send(ws, { type: 'error', message: 'That room already has 4 players.' });
+       }
+       room = target;
+-      player = { ws, name: cleanName(m.name), held: [false, false, false, false], dir: [0, 0, 0, 0] };
+-      room.players.forEach(letGo);
++      player = { ws, name: cleanName(m.name), seat: 0, held: false, target: null };
+       room.players.push(player);
++      reseat(room);
+       sendRoom(room);
+-      send(ws, snapshot(room));
++      broadcast(room, snapshot(room));
+     } else if (!room) {
+       return;
+     } else if (m.type === 'press') {
+-      const s = m.seat;
+-      if (Number.isInteger(s) && s >= 0 && s < 4 && owner(room, s) === player) player.held[s] = !!m.down;
+-    } else if (m.type === 'move') {
+-      const s = m.seat;
+-      if ([0, 1, 2, 3].includes(s) && [-1, 0, 1].includes(m.dir) && owner(room, s) === player) player.dir[s] = m.dir;
+-    } else if (m.type === 'start' && room.phase === 'waiting') {
++      player.held = !!m.down;
++    } else if (m.type === 'slide') {
++      if (Number.isFinite(m.pos)) player.target = Math.max(0, Math.min(1, m.pos));
++    } else if (m.type === 'start' && room.phase === 'waiting' && room.players.length > 1) {
+       room.phase = 'running';
+       broadcast(room, snapshot(room));
+     } else if (m.type === 'restart') {
+@@ -152,11 +150,10 @@ const loop = setInterval(() => {
+     acc -= DT;
+     ticks++;
+     for (const room of rooms.values()) {
+-      const dirs = [0, 1, 2, 3].map((s) => owner(room, s).dir[s]);
+-      const moving = room.phase !== 'done' && dirs.some(Boolean);
+-      if (moving) game.move(room.state, dirs, DT);
++      const targets = [0, 1, 2, 3].map((s) => owner(room, s)?.target ?? null);
++      const moving = room.phase !== 'done' && game.move(room.state, targets, DT, room.players.length);
+       if (room.phase === 'running') {
+-        const held = [0, 1, 2, 3].map((s) => owner(room, s).held[s]);
++        const held = [0, 1, 2, 3].map((s) => !!owner(room, s)?.held);
+         if (game.step(room.state, held, DT)) {
+           room.phase = 'done';
+           room.state.firing.fill(false);
+diff --git a/test/race.js b/test/race.js
+index f0ae0fb..5783e9c 100644
+--- a/test/race.js
++++ b/test/race.js
+@@ -5,6 +5,7 @@ const fs = require('fs');
+ const os = require('os');
+ const path = require('path');
+ const WebSocket = require('ws');
++const game = require('../game');
+ 
+ const PORT = 3999;
+ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'raft-'));
+@@ -48,22 +49,20 @@ const until = async (fn, ms = 240000) => {
+   bots[0].send({ type: 'start' });
+   await until(() => bots[3].state.phase === 'running');
+ 
+-  // A player cannot push from someone else's seat.
+-  bots[1].send({ type: 'press', seat: 0, down: true });
+-  await new Promise((r) => setTimeout(r, 300));
++  // A press only affects the sender's own rider.
++  bots[1].send({ type: 'press', down: true });
++  await until(() => bots[0].state.firing[1]);
+   assert.strictEqual(bots[0].state.firing[0], false);
++  bots[1].send({ type: 'press', down: false });
+ 
+-  // Riders move, but only within their quarter and only for their owner.
+-  bots[0].send({ type: 'move', seat: 0, dir: -1 });
+-  bots[1].send({ type: 'move', seat: 2, dir: -1 });
+-  await new Promise((r) => setTimeout(r, 1200));
+-  assert.strictEqual(bots[0].state.phi[0], 1.23);
+-  assert.strictEqual(bots[0].state.phi[2], 0.79);
+-  bots[0].send({ type: 'move', seat: 0, dir: 1 });
+-  await until(() => bots[0].state.phi[0] === 0.34);
+-  bots[0].send({ type: 'move', seat: 0, dir: 0 });
++  // Sliding moves only your own rider, within their quarter (seat 0 is mirrored).
++  bots[0].send({ type: 'slide', pos: -5 });
++  await until(() => bots[0].state.phi[0] === -1.23);
++  assert.strictEqual(bots[0].state.phi[2], Math.round(game.newState(4).phi[2] * 1000) / 1000);
++  bots[0].send({ type: 'slide', pos: 1 });
++  await until(() => bots[0].state.phi[0] === -0.34);
+   bots[0].send({ type: 'restart' });
+-  await until(() => bots[0].state.phase === 'waiting' && bots[0].state.phi[0] === 0.79);
++  await until(() => bots[0].state.phase === 'waiting' && bots[0].state.phi[0] === -0.785);
+   bots[0].send({ type: 'start' });
+   await until(() => bots[0].state.phase === 'running');
+ 
+@@ -83,7 +82,7 @@ const until = async (fn, ms = 240000) => {
+     [!back && err > -0.1, !back && err < 0.1, back, back].forEach((down, seat) => {
+       if (down === held[seat]) return;
+       held[seat] = down;
+-      bots[seat].send({ type: 'press', seat, down });
++      bots[seat].send({ type: 'press', down });
+     });
+   }, 50);
+ 
+@@ -97,6 +96,7 @@ const until = async (fn, ms = 240000) => {
+ 
+   bots[3].ws.close();
+   await until(() => bots[0].room.players.length === 3);
++  await until(() => bots[0].state.phi[2] === Math.round(Math.PI * 1000) / 1000);
+   console.log(`PASS: 4 players finished in ${rows[0].time}s with ${rows[0].crashes} crashes`);
+   srv.kill(); process.exit(0);
+ })().catch((e) => { console.error(e); srv.kill(); process.exit(1); });

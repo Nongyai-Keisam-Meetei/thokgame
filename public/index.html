@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gas Raft Gang</title>
+<link rel="icon" href="data:,">
+<style>
+html,body{height:100%;margin:0;overflow:hidden;background:#8fd0e8;font:15px system-ui,sans-serif;color:#fff}
+body{position:relative}canvas{position:absolute;inset:0}
+#ui{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:space-between;align-items:center;pointer-events:none;padding:calc(8px + env(safe-area-inset-top,0px)) 8px calc(8px + env(safe-area-inset-bottom,0px))}
+#top{text-align:center;text-shadow:0 1px 3px #000;font-weight:700}
+#bottom{width:100%;max-width:460px}
+#controls{display:flex;flex-direction:column;gap:10px}
+#slider{pointer-events:auto;width:100%;height:48px;margin:0;padding:0;touch-action:none;accent-color:var(--c,#fff)}
+#fart{width:100%;padding:28px;font-size:22px}
+button{pointer-events:auto;font:700 15px system-ui,sans-serif;border:0;border-radius:12px;padding:14px 8px;touch-action:none;user-select:none;-webkit-user-select:none;background:var(--c,#fff);color:#111;cursor:pointer}
+button.on{outline:4px solid #fff}
+button:disabled{cursor:default;filter:saturate(.35)}
+.bar{display:flex;gap:6px;justify-content:center;margin-top:6px;flex-wrap:wrap}
+.bar button{padding:8px 14px}
+#lobby{position:absolute;inset:0;overflow:auto;display:flex;background:#08283ccc;padding:16px}
+#card{margin:auto;width:100%;max-width:340px;display:flex;flex-direction:column;gap:10px;text-align:center}
+#card h1{margin:0}
+input{font:700 16px system-ui,sans-serif;border:0;border-radius:12px;padding:12px;text-align:center;min-width:0}
+#join{display:flex;gap:6px}#code{flex:1;text-transform:uppercase}
+#board{margin:0;padding-left:24px;text-align:left}
+#error{color:#ffb4a2;min-height:1.2em}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="ui" hidden>
+  <div id="top">
+    <div id="roomline"></div>
+    <div id="info" role="status"></div>
+    <div id="time"></div>
+    <div class="bar"><button id="start">Start</button><button id="re">Restart</button><button id="invite">Copy invite link</button><button id="leave">Leave</button></div>
+  </div>
+  <div id="bottom"><div id="controls">
+      <input id="slider" type="range" min="0" max="100" value="50" aria-label="Your position on the raft">
+      <button id="fart">FART</button>
+    </div></div>
+</div>
+<div id="lobby">
+  <div id="card">
+    <h1>Gas Raft Gang</h1>
+    <div>Up to four players steer one heavy raft with fart power.</div>
+    <input id="name" maxlength="16" placeholder="Your name" autocomplete="nickname" aria-label="Your name">
+    <button id="create">Create a room</button>
+    <form id="join"><input id="code" maxlength="4" placeholder="Room code" autocomplete="off" aria-label="Room code"><button>Join</button></form>
+    <div id="error" role="alert"></div>
+    <div id="boardwrap" hidden><b>Fastest crossings</b><ol id="board"></ol></div>
+  </div>
+</div>
+<script src="/three.min.js"></script>
+<script src="/client.js"></script>
+</body>
+</html>

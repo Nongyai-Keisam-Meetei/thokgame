@@ -1,0 +1,23 @@
+{
+  "name": "gas-raft-gang",
+  "version": "1.0.0",
+  "description": "Online co-op raft game",
+  "main": "server.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/race.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "three": "0.128.0",
+    "ws": "^8.23.4"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

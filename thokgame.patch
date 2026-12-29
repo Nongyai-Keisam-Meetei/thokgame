@@ -1,0 +1,944 @@
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..95cdeca
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,3 @@
++node_modules
++data
++test
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..15de390
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,2 @@
++node_modules
++data
+diff --git a/Dockerfile b/Dockerfile
+new file mode 100644
+index 0000000..fda5254
+--- /dev/null
++++ b/Dockerfile
+@@ -0,0 +1,11 @@
++FROM node:22-alpine
++WORKDIR /app
++COPY package*.json ./
++RUN npm ci --omit=dev
++COPY server.js game.js leaderboard.js ./
++COPY public ./public
++RUN mkdir data && chown node data
++USER node
++ENV NODE_ENV=production
++EXPOSE 3000
++CMD ["node", "server.js"]
+diff --git a/README.md b/README.md
+index 4caebb11094be4f78dffb8db4869a38ab6e6f1e9..c8aab6e606c8b76ec4eba9a5551b5933c217f3a6 100644
+GIT binary patch
+delta 61
+zcmbQlw~%i`7^6W+Myf(SkSHqF)Kdrna*7huN)$2@ixu+oQWc6*lS?x5^ArkFixdiS
+O5-U@SHpes0W(5F^9u<55
+
+delta 47
+zcmZ3;H;HdU7$av+VsVK=NqN5J<~GLJtP;u$3JfI-84URh*$n9ni43_6sSLafTnqq6
+Cv<p)J
+
+diff --git a/game.js b/game.js
+new file mode 100644
+index 0000000..1be65ef
+--- /dev/null
++++ b/game.js
+@@ -0,0 +1,83 @@
++// Raft physics. Runs only on the server, so every player sees the same raft.
++// The raft has one section per player (at least two). Angles are measured from the back
++// of the raft. Each entry is [angle at slider left, angle at slider right] for a seat.
++// Seats 0 and 1 are at the back and push; seats 2 and 3 are in front and brake.
++const PI = Math.PI;
++const LAYOUTS = {
++  2: [[-1.23, -0.34], [0.34, 1.23]],
++  3: [[-1.57, -0.34], [0.34, 1.57], [PI + 0.7, PI - 0.7]],
++  4: [[-1.23, -0.34], [0.34, 1.23], [PI + 1.23, PI + 0.34], [PI - 0.34, PI - 1.23]],
++};
++const layout = (players) => LAYOUTS[Math.max(2, Math.min(4, players))];
++const STAND = 1.65;                 // distance of a rider from the centre
++const RAFT_R = 2.2;
++
++const seatPos = (phi) => [STAND * Math.sin(phi), STAND * Math.cos(phi)];
++
++// Walks each rider towards their slider position: 0 = screen left, 1 = screen right,
++// null = stay put. Returns true if anyone moved.
++function move(S, targets, dt, players) {
++  let moved = false;
++  layout(players).forEach(([left, right], i) => {
++    if (targets[i] == null) return;
++    const goal = left + targets[i] * (right - left);
++    const gap = goal - S.phi[i];
++    if (!gap) return;
++    S.phi[i] = Math.abs(gap) <= 1.4 * dt ? goal : S.phi[i] + Math.sign(gap) * 1.4 * dt;
++    moved = true;
++  });
++  return moved;
++}
++const ROCKS = [[-3, -22, 2.2], [4, -42, 2.6]];
++const FINISH_Z = -85;
++
++function newState(players = 2) {
++  const seats = layout(players);
++  const phi = [0, 1, 2, 3].map((i) => (seats[i] ? (seats[i][0] + seats[i][1]) / 2 : 0));
++  return { x: 0, z: 0, a: 0, vx: 0, vz: 0, w: 0, p: 0, pv: 0, r: 0, rv: 0,
++    t: 0, hits: 0, time: 0, gas: [1, 1, 1, 1], phi, firing: [false, false, false, false] };
++}
++
++function hit(S, cx, cz, min) {
++  const dx = S.x - cx, dz = S.z - cz, d = Math.hypot(dx, dz) || 1;
++  if (d >= min) return;
++  const nx = dx / d, nz = dz / d, v = S.vx * nx + S.vz * nz;
++  S.x = cx + nx * min; S.z = cz + nz * min;
++  if (v < 0) {
++    S.vx -= 1.4 * v * nx; S.vz -= 1.4 * v * nz;
++    if (v < -1) { S.hits++; S.w += Math.random() - 0.5; S.pv += nz; S.rv -= nx; }
++  }
++}
++
++// Advances a running game. Returns true on the step that crosses the finish line.
++function step(S, held, dt) {
++  S.time += dt; S.t += dt;
++  let tp = 0, tr = 0;
++  S.phi.forEach((phi, i) => {
++    const [x, z] = seatPos(phi);
++    S.firing[i] = !!held[i] && S.gas[i] > 0.02;
++    if (S.firing[i]) {
++      S.gas[i] -= dt * 0.4;
++      const f = i < 2 ? 4.5 : -2.8;
++      S.vx += Math.sin(S.a) * f * dt; S.vz -= Math.cos(S.a) * f * dt;
++      S.w -= (x / 1.2) * 0.7 * dt; // further out turns harder
++      tp -= z * 0.06; tr += x * 0.07;
++    } else {
++      S.gas[i] = Math.min(1, S.gas[i] + (held[i] ? 0 : dt * 0.3));
++    }
++  });
++  const drag = Math.exp(-0.45 * dt);
++  S.vx *= drag; S.vz *= drag; S.w *= Math.exp(-1.1 * dt);
++  S.vz -= 0.35 * dt; S.a += S.w * dt; S.x += S.vx * dt; S.z += S.vz * dt;
++  if (Math.abs(S.x) > 7.5) hit(S, Math.sign(S.x) * 10, S.z, 2.5);
++  if (S.z > 5) { S.z = 5; S.vz = 0; }
++  ROCKS.forEach(([x, z, r]) => hit(S, x, z, r + RAFT_R));
++  const rot = S.time * 0.7, ux = Math.cos(rot), uz = -Math.sin(rot);
++  const k = Math.max(-5, Math.min(5, S.x * ux + (S.z + 64) * uz));
++  hit(S, k * ux, -64 + k * uz, RAFT_R + 0.5);
++  S.pv += ((tp - S.p) * 14 - S.pv * 2.5) * dt; S.p += S.pv * dt;
++  S.rv += ((tr - S.r) * 14 - S.rv * 2.5) * dt; S.r += S.rv * dt;
++  return S.z < FINISH_Z;
++}
++
++module.exports = { newState, step, move, seatPos, layout };
+diff --git a/leaderboard.js b/leaderboard.js
+new file mode 100644
+index 0000000..17b6c68
+--- /dev/null
++++ b/leaderboard.js
+@@ -0,0 +1,23 @@
++// Best finish times, kept in a small JSON file.
++const fs = require('fs');
++const path = require('path');
++
++module.exports = function createLeaderboard(dir) {
++  const file = path.join(dir, 'leaderboard.json');
++  let rows = [];
++  try { rows = JSON.parse(fs.readFileSync(file, 'utf8')); }
++  catch (e) { if (e.code !== 'ENOENT') console.error('Could not read leaderboard:', e.message); }
++  return {
++    top: () => rows.slice(0, 10),
++    add(row) {
++      rows.push(row);
++      rows.sort((a, b) => a.time - b.time || a.crashes - b.crashes);
++      rows = rows.slice(0, 100);
++      try {
++        fs.mkdirSync(dir, { recursive: true });
++        fs.writeFileSync(file + '.tmp', JSON.stringify(rows));
++        fs.renameSync(file + '.tmp', file);
++      } catch (e) { console.error('Could not save leaderboard:', e.message); }
++    },
++  };
++};
+diff --git a/package-lock.json b/package-lock.json
+new file mode 100644
+index 0000000..09d5295
+--- /dev/null
++++ b/package-lock.json
+@@ -0,0 +1,47 @@
++{
++  "name": "gas-raft-gang",
++  "version": "1.0.0",
++  "lockfileVersion": 3,
++  "requires": true,
++  "packages": {
++    "": {
++      "name": "gas-raft-gang",
++      "version": "1.0.0",
++      "license": "ISC",
++      "dependencies": {
++        "three": "0.128.0",
++        "ws": "^8.23.4"
++      },
++      "engines": {
++        "node": ">=18"
++      }
++    },
++    "node_modules/three": {
++      "version": "0.128.0",
++      "resolved": "https://registry.npmjs.org/three/-/three-0.128.0.tgz",
++      "integrity": "sha512-i0ap/E+OaSfzw7bD1TtYnPo3VEplkl70WX5fZqZnfZsE3k3aSFudqrrC9ldFZfYFkn1zwDmBcdGfiIm/hnbyZA==",
++      "license": "MIT"
++    },
++    "node_modules/ws": {
++      "version": "8.23.4",
++      "resolved": "https://registry.npmjs.org/ws/-/ws-8.23.4.tgz",
++      "integrity": "sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=10.0.0"
++      },
++      "peerDependencies": {
++        "bufferutil": "^4.0.1",
++        "utf-8-validate": ">=5.0.2"
++      },
++      "peerDependenciesMeta": {
++        "bufferutil": {
++          "optional": true
++        },
++        "utf-8-validate": {
++          "optional": true
++        }
++      }
++    }
++  }
++}
+diff --git a/package.json b/package.json
+new file mode 100644
+index 0000000..15dbdca
+--- /dev/null
++++ b/package.json
+@@ -0,0 +1,23 @@
++{
++  "name": "gas-raft-gang",
++  "version": "1.0.0",
++  "description": "Online co-op raft game",
++  "main": "server.js",
++  "directories": {
++    "test": "test"
++  },
++  "scripts": {
++    "start": "node server.js",
++    "test": "node test/race.js"
++  },
++  "keywords": [],
++  "author": "",
++  "license": "ISC",
++  "dependencies": {
++    "three": "0.128.0",
++    "ws": "^8.23.4"
++  },
++  "engines": {
++    "node": ">=18"
++  }
++}
+diff --git a/public/client.js b/public/client.js
+new file mode 100644
+index 0000000..73f0e52
+--- /dev/null
++++ b/public/client.js
+@@ -0,0 +1,303 @@
++const $ = (id) => document.getElementById(id), T = THREE;
++const COL = ['#ff8a5c', '#ffd84d', '#c99bff', '#7ee081'];
++const seatPos = (phi) => [1.65 * Math.sin(phi), 1.65 * Math.cos(phi)]; // must match game.js
++const PLACES = {
++  2: ['left', 'right'],
++  3: ['back left', 'back right', 'front'],
++  4: ['back left', 'back right', 'front left', 'front right'],
++};
++
++// ---------- Scene ----------
++const R = new T.WebGLRenderer({ antialias: true });
++document.body.prepend(R.domElement);
++R.setPixelRatio(Math.min(devicePixelRatio, 2));
++R.shadowMap.enabled = true;
++const scene = new T.Scene();
++scene.background = new T.Color('#8fd0e8');
++scene.fog = new T.Fog('#8fd0e8', 35, 90);
++const cam = new T.PerspectiveCamera(60, 1, 0.1, 200);
++function size() { R.setSize(innerWidth, innerHeight); cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); }
++addEventListener('resize', size); size();
++scene.add(new T.HemisphereLight('#fff', '#356', 0.8));
++const sun = new T.DirectionalLight('#fff', 0.6);
++sun.position.set(10, 20, 5); sun.castShadow = true; scene.add(sun, sun.target);
++Object.assign(sun.shadow.camera, { left: -12, right: 12, top: 12, bottom: -12 });
++const mat = (c) => new T.MeshLambertMaterial({ color: c });
++function mesh(geo, c, x, y, z, parent = scene) {
++  const m = new T.Mesh(geo, mat(c)); m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; parent.add(m); return m;
++}
++const box = (w, h, d) => new T.BoxGeometry(w, h, d);
++const water = mesh(new T.PlaneGeometry(20, 130, 20, 130), '#238bb0', 0, 0, -45);
++water.rotation.x = -Math.PI / 2; water.castShadow = false;
++for (const s of [-1, 1]) {
++  mesh(box(8, 2, 130), '#4f9d55', s * 14, 0, -45);
++  for (let z = 10; z > -100; z -= 9) mesh(new T.ConeGeometry(1.4, 4, 7), '#2f6b3c', s * (12 + Math.abs(z % 4)), 3, z);
++}
++for (let i = 0; i < 20; i++) mesh(box(1, 0.1, 1), i % 2 ? '#fff' : '#111', i - 9.5, 0.25, -85);
++[[-3, -22, 2.2], [4, -42, 2.6]].forEach(([x, z, r]) => mesh(new T.DodecahedronGeometry(r), '#6b747c', x, 0.4, z));
++const log = mesh(box(10, 1, 1), '#5c3a1e', 0, 0.6, -64);
++mesh(new T.CylinderGeometry(0.8, 0.8, 2, 10), '#444', 0, 0.5, -64);
++
++const raft = new T.Group(), deck = new T.Group(); raft.add(deck); scene.add(raft);
++// Round raft: logs cut to the circle, a rope rim and two crossed dividers.
++for (let i = -4; i <= 4; i++) {
++  const x = i * 0.5, len = 2 * Math.sqrt(2.3 * 2.3 - x * x);
++  const l = mesh(new T.CylinderGeometry(0.26, 0.26, len, 10), i % 2 ? '#a8713d' : '#946132', x, 0, 0, deck);
++  l.rotation.x = Math.PI / 2;
++}
++const rim = mesh(new T.TorusGeometry(2.3, 0.14, 8, 48), '#d8c08a', 0, 0.12, 0, deck);
++rim.rotation.x = Math.PI / 2;
++// Dividers: one section per player, redrawn when the number of players changes.
++const walls = new T.Group(); deck.add(walls);
++function setSections(n) {
++  walls.children.slice().forEach((w) => { walls.remove(w); w.geometry.dispose(); w.material.dispose(); });
++  for (let i = 0; i < n; i++) {
++    const a = i * 2 * Math.PI / n;
++    const w = mesh(box(0.14, 0.4, 2.25), '#e8d3a0', Math.sin(a) * 1.125, 0.42, Math.cos(a) * 1.125, walls);
++    w.rotation.y = a;
++  }
++}
++setSections(4);
++const riders = COL.map((_, i) => {
++  const g = new T.Group(); g.position.y = 0.3; deck.add(g);
++  const dark = '#14141c';
++  mesh(new T.CylinderGeometry(0.28, 0.45, 1, 12), dark, 0, 0.55, 0, g);
++  mesh(new T.SphereGeometry(0.38, 16, 12), dark, 0, 1.4, 0, g);
++  const ring = mesh(new T.TorusGeometry(0.47, 0.08, 8, 20), COL[i], 0, 0.12, 0, g); ring.rotation.x = Math.PI / 2;
++  return g;
++});
++
++// ---------- Sound ----------
++let ac;
++function unlockAudio() { try { ac = ac || new AudioContext(); ac.resume(); } catch (e) {} }
++addEventListener('pointerdown', unlockAudio);
++addEventListener('keydown', unlockAudio);
++function toot(i) {
++  if (!ac || ac.state !== 'running') return;
++  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
++  o.type = 'sawtooth';
++  o.frequency.setValueAtTime(80 + i * 18 + Math.random() * 30, t);
++  o.frequency.linearRampToValueAtTime(40, t + 0.2);
++  g.gain.setValueAtTime(0.1, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
++  o.connect(g).connect(ac.destination); o.start(t); o.stop(t + 0.23);
++}
++
++// ---------- Network ----------
++let ws, room = null, lastError = '';
++const REST = { phase: 'waiting', time: 0, t: 0, hits: 0, x: 0, z: 0, a: 0, p: 0, r: 0, gas: [1, 1, 1, 1], phi: [0.79, 0.79, 0.79, 0.79], firing: [] };
++let latest = REST, snaps = [];
++const send = (msg) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
++
++function connect() {
++  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
++  ws.onopen = () => {
++    $('error').textContent = lastError;
++    // After a dropped connection, try to get back into the same room.
++    if (room) send({ type: 'join', code: room.code, name: myName() });
++  };
++  ws.onclose = () => {
++    $('error').textContent = 'Connection lost. Reconnecting...';
++    if (room) $('info').textContent = 'Connection lost. Reconnecting...';
++    releaseAll();
++    setTimeout(connect, 1500);
++  };
++  ws.onmessage = (e) => {
++    const m = JSON.parse(e.data);
++    if (m.type === 'room') enterRoom(m);
++    else if (m.type === 'state') onState(m);
++    else if (m.type === 'finished') loadBoard();
++    else if (m.type === 'error') { showLobby(); lastError = $('error').textContent = m.message; }
++  };
++}
++
++function onState(m) {
++  if (m.phase !== latest.phase && m.phase === 'waiting') { snaps = []; releaseAll(); setThumb(50); }
++  latest = m;
++  snaps.push({ at: performance.now(), s: m });
++  if (snaps.length > 30) snaps.shift();
++  updateHud();
++}
++
++// Draw slightly in the past and blend between snapshots, to hide network jitter.
++function view(now) {
++  const at = now - 100;
++  while (snaps.length > 2 && snaps[1].at <= at) snaps.shift();
++  const [a, b] = snaps;
++  if (!b) return a ? a.s : REST;
++  const k = Math.max(0, Math.min(1, (at - a.at) / (b.at - a.at || 1)));
++  const out = { ...b.s };
++  for (const key of ['x', 'z', 'a', 'p', 'r', 'time']) out[key] = a.s[key] + (b.s[key] - a.s[key]) * k;
++  out.phi = b.s.phi.map((v, i) => a.s.phi[i] + (v - a.s.phi[i]) * k);
++  return out;
++}
++
++// ---------- Lobby and HUD ----------
++const store = {
++  get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
++  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} },
++};
++const myName = () => $('name').value.trim();
++$('name').value = store.get('name') || '';
++const invited = (new URLSearchParams(location.search).get('room') || '').toUpperCase().slice(0, 4);
++$('code').value = invited;
++
++function go(msg) {
++  lastError = $('error').textContent = '';
++  store.set('name', myName());
++  send({ ...msg, name: myName() });
++}
++$('create').onclick = () => go({ type: 'create' });
++$('join').onsubmit = (e) => { e.preventDefault(); go({ type: 'join', code: $('code').value.trim() }); };
++$('start').onclick = () => { send({ type: 'start' }); $('start').blur(); };
++$('re').onclick = () => { send({ type: 'restart' }); $('re').blur(); };
++$('leave').onclick = () => { send({ type: 'leave' }); showLobby(); };
++$('invite').onclick = async () => {
++  const link = location.origin + '/?room=' + room.code;
++  try { await navigator.clipboard.writeText(link); $('invite').textContent = 'Copied'; }
++  catch (e) { prompt('Share this link', link); }
++  setTimeout(() => { $('invite').textContent = 'Copy invite link'; }, 1500);
++};
++
++function enterRoom(m) {
++  releaseAll();
++  setThumb(50);
++  room = m;
++  const n = Math.max(2, m.players.length);
++  setSections(n);
++  $('lobby').hidden = true; $('ui').hidden = false;
++  document.activeElement.blur();
++  history.replaceState(null, '', '/?room=' + m.code);
++  $('roomline').textContent = 'Room ' + m.code + ' · ' + m.players.join(', ') + ' (' + m.players.length + '/4)';
++  $('controls').style.setProperty('--c', COL[m.you]);
++  updateHud();
++}
++
++function showLobby() {
++  releaseAll();
++  room = null; latest = REST; snaps = [];
++  $('lobby').hidden = false; $('ui').hidden = true;
++  history.replaceState(null, '', '/');
++  loadBoard();
++}
++
++function updateHud() {
++  if (!room) return;
++  const s = latest;
++  $('start').hidden = s.phase !== 'waiting';
++  $('re').hidden = s.phase === 'waiting';
++  $('start').disabled = room.players.length < 2;
++  const role = 'You are ' + PLACES[Math.max(2, room.players.length)][room.you] + (room.you < 2 ? ', you push.' : ', you brake.');
++  $('info').textContent = s.phase === 'done' ? 'Finished with ' + s.hits + ' crashes. Press Restart to go again.'
++    : s.phase === 'waiting' && room.players.length < 2 ? 'Waiting for at least one more player.'
++    : role + ' Slide to move on the raft.';
++  $('time').textContent = s.t.toFixed(1) + ' s, ' + Math.max(0, Math.round(85 + s.z)) + ' m to go';
++}
++
++async function loadBoard() {
++  try {
++    const rows = await (await fetch('/api/leaderboard')).json();
++    $('board').replaceChildren(...rows.map((r) => {
++      const li = document.createElement('li');
++      li.textContent = r.time.toFixed(1) + ' s, ' + r.crashes + ' crashes: ' + r.team.join(', ');
++      return li;
++    }));
++    $('boardwrap').hidden = !rows.length;
++  } catch (e) {}
++}
++
++// ---------- Controls ----------
++const fart = $('fart'), slider = $('slider');
++let held = false;
++function press(down) {
++  if ((down && !room) || held === down) return;
++  held = down;
++  fart.classList.toggle('on', down);
++  send({ type: 'press', down });
++}
++const releaseAll = () => press(false);
++fart.onpointerdown = (e) => { fart.setPointerCapture(e.pointerId); press(true); };
++fart.onpointerup = fart.onpointercancel = fart.onlostpointercapture = releaseAll;
++fart.oncontextmenu = (e) => e.preventDefault();
++
++// Curved slider: the bottom-left quarter of a circle centred at (180, 30) in the SVG.
++// 0 is the upper-left end of the curve, 100 is the lower-right end.
++let pos = 50, finger = null;
++function setThumb(value) {
++  pos = Math.max(0, Math.min(100, value));
++  const t = pos / 100 * Math.PI / 2;
++  $('thumb').setAttribute('cx', 180 - 145 * Math.cos(t));
++  $('thumb').setAttribute('cy', 30 + 145 * Math.sin(t));
++  slider.setAttribute('aria-valuenow', Math.round(pos));
++}
++function slide(value) {
++  setThumb(value);
++  send({ type: 'slide', pos: pos / 100 });
++}
++// Follows the finger by its angle around the circle, so it need not stay exactly on the line.
++function drag(e) {
++  const r = slider.getBoundingClientRect();
++  const x = (e.clientX - r.left) * 210 / r.width, y = (e.clientY - r.top) * 210 / r.height;
++  slide(Math.atan2(Math.max(0, y - 30), Math.max(0, 180 - x)) / (Math.PI / 2) * 100);
++}
++slider.onpointerdown = (e) => { e.preventDefault(); finger = e.pointerId; slider.setPointerCapture(finger); drag(e); };
++slider.onpointermove = (e) => { if (e.pointerId === finger) drag(e); };
++slider.onpointerup = slider.onpointercancel = slider.onlostpointercapture = () => { finger = null; };
++slider.oncontextmenu = (e) => e.preventDefault();
++
++// Keyboard: space farts, A/D or the arrow keys move.
++for (const [ev, down] of [['keydown', true], ['keyup', false]]) {
++  addEventListener(ev, (e) => {
++    if (!room || e.target.tagName === 'INPUT') return;
++    const key = e.key.toLowerCase();
++    if (key === ' ') { e.preventDefault(); press(down); return; }
++    const step = { a: -8, arrowleft: -8, d: 8, arrowright: 8 }[key];
++    if (step && down) { e.preventDefault(); slide(pos + step); }
++  });
++}
++addEventListener('blur', releaseAll);
++
++// ---------- Render loop ----------
++let last = 0, puffs = [];
++const cool = [0, 0, 0, 0];
++const look = new T.Vector3(0, 0, -4), goal = new T.Vector3();
++cam.position.set(0, 8, 11);
++function loop(now) {
++  const dt = Math.min(0.033, (now - last) / 1000 || 0); last = now;
++  const S = view(now), idle = now / 1000;
++  log.rotation.y = S.time * 0.7;
++  raft.position.set(S.x, 0.25 + Math.sin(idle * 1.6) * 0.08, S.z);
++  raft.rotation.y = -S.a;
++  deck.rotation.set(S.p + Math.sin(idle * 1.1) * 0.02, 0, S.r + Math.sin(idle * 1.4) * 0.025);
++  riders.forEach((g, i) => {
++    const [x, z] = seatPos(S.phi[i]);
++    g.visible = !!(room && room.seats[i]);
++    g.position.x = x; g.position.z = z;
++    g.scale.y = S.firing[i] ? 0.8 : 1;
++    if (room && i === room.you) fart.style.opacity = 0.45 + 0.55 * Math.max(0, S.gas[i]);
++    cool[i] -= dt;
++    if (!S.firing[i] || cool[i] > 0) return;
++    cool[i] = 0.16;
++    toot(i);
++    const m = mesh(new T.SphereGeometry(0.35, 8, 6), COL[i], 0, 0, 0);
++    m.material.transparent = true; m.castShadow = false;
++    const c = Math.cos(S.a), s = Math.sin(S.a), lz = z + Math.sign(z);
++    m.position.set(S.x + x * c - lz * s, 0.6, S.z + x * s + lz * c);
++    puffs.push({ m, l: 1 });
++  });
++  puffs = puffs.filter((p) => {
++    p.l -= dt;
++    p.m.scale.setScalar(1 + (1 - p.l) * 2); p.m.position.y += dt * 0.8; p.m.material.opacity = Math.max(0, p.l * 0.7);
++    if (p.l > 0) return true;
++    scene.remove(p.m); p.m.geometry.dispose(); p.m.material.dispose(); return false;
++  });
++  const k = 1 - Math.exp(-2 * dt), far = cam.aspect < 1 ? 1.4 : 1;
++  cam.position.lerp(goal.set(S.x * 0.7, 8 * far, S.z + 11 * far), k);
++  look.lerp(goal.set(S.x, 0, S.z - 4), k * 2);
++  cam.lookAt(look);
++  sun.position.set(S.x + 10, 20, S.z + 5); sun.target.position.set(S.x, 0, S.z);
++  R.render(scene, cam);
++  requestAnimationFrame(loop);
++}
++requestAnimationFrame(loop);
++loadBoard();
++connect();
+diff --git a/public/index.html b/public/index.html
+new file mode 100644
+index 0000000..98d13a1
+--- /dev/null
++++ b/public/index.html
+@@ -0,0 +1,64 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
++<title>Gas Raft Gang</title>
++<link rel="icon" href="data:,">
++<style>
++html,body{height:100%;margin:0;overflow:hidden;background:#8fd0e8;font:15px system-ui,sans-serif;color:#fff}
++body{position:relative}canvas{position:absolute;inset:0}
++#ui{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:space-between;align-items:center;pointer-events:none;padding:calc(8px + env(safe-area-inset-top,0px)) 8px calc(8px + env(safe-area-inset-bottom,0px))}
++#top{text-align:center;text-shadow:0 1px 3px #000;font-weight:700}
++#bottom{width:100%;max-width:640px}
++#controls{display:flex;justify-content:space-between;align-items:flex-end;gap:8px}
++#slider{pointer-events:auto;width:min(52vw,210px,55vh);aspect-ratio:1;touch-action:none;cursor:pointer;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
++#slider path{fill:none;stroke-linecap:round}
++#fart{flex:none;width:min(34vw,140px,36vh);aspect-ratio:1;border-radius:50%;padding:0;margin:0 8px 8px 0;font-size:26px;box-shadow:0 5px 12px #0006}
++button{pointer-events:auto;font:700 15px system-ui,sans-serif;border:0;border-radius:12px;padding:14px 8px;touch-action:none;user-select:none;-webkit-user-select:none;background:var(--c,#fff);color:#111;cursor:pointer}
++button.on{outline:4px solid #fff}
++button:disabled{cursor:default;filter:saturate(.35)}
++.bar{display:flex;gap:6px;justify-content:center;margin-top:6px;flex-wrap:wrap}
++.bar button{padding:8px 14px}
++#lobby{position:absolute;inset:0;overflow:auto;display:flex;background:#08283ccc;padding:16px}
++#card{margin:auto;width:100%;max-width:340px;display:flex;flex-direction:column;gap:10px;text-align:center}
++#card h1{margin:0}
++input{font:700 16px system-ui,sans-serif;border:0;border-radius:12px;padding:12px;text-align:center;min-width:0}
++#join{display:flex;gap:6px}#code{flex:1;text-transform:uppercase}
++#board{margin:0;padding-left:24px;text-align:left}
++#error{color:#ffb4a2;min-height:1.2em}
++[hidden]{display:none!important}
++</style>
++</head>
++<body>
++<div id="ui" hidden>
++  <div id="top">
++    <div id="roomline"></div>
++    <div id="info" role="status"></div>
++    <div id="time"></div>
++    <div class="bar"><button id="start">Start</button><button id="re">Restart</button><button id="invite">Copy invite link</button><button id="leave">Leave</button></div>
++  </div>
++  <div id="bottom"><div id="controls">
++      <svg id="slider" viewBox="0 0 210 210" role="slider" tabindex="0" aria-label="Your position on the raft" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
++        <path d="M35 30 A145 145 0 0 0 180 175" stroke="#08283c99" stroke-width="22"/>
++        <path d="M35 30 A145 145 0 0 0 180 175" stroke="#fff" stroke-width="6"/>
++        <circle id="thumb" r="28" cx="77.5" cy="132.5" style="fill:var(--c,#fff)" stroke="#fff" stroke-width="4"/>
++      </svg>
++      <button id="fart">FART</button>
++    </div></div>
++</div>
++<div id="lobby">
++  <div id="card">
++    <h1>Gas Raft Gang</h1>
++    <div>Up to four players steer one heavy raft with fart power.</div>
++    <input id="name" maxlength="16" placeholder="Your name" autocomplete="nickname" aria-label="Your name">
++    <button id="create">Create a room</button>
++    <form id="join"><input id="code" maxlength="4" placeholder="Room code" autocomplete="off" aria-label="Room code"><button>Join</button></form>
++    <div id="error" role="alert"></div>
++    <div id="boardwrap" hidden><b>Fastest crossings</b><ol id="board"></ol></div>
++  </div>
++</div>
++<script src="/three.min.js"></script>
++<script src="/client.js"></script>
++</body>
++</html>
+diff --git a/render.yaml b/render.yaml
+new file mode 100644
+index 0000000..9b79d16
+--- /dev/null
++++ b/render.yaml
+@@ -0,0 +1,8 @@
++services:
++  - type: web
++    name: gas-raft-gang
++    runtime: node
++    plan: free
++    buildCommand: npm ci
++    startCommand: npm start
++    healthCheckPath: /health
+diff --git a/server.js b/server.js
+new file mode 100644
+index 0000000..ab8c5ff
+--- /dev/null
++++ b/server.js
+@@ -0,0 +1,192 @@
++const http = require('http');
++const fs = require('fs');
++const path = require('path');
++const { WebSocketServer } = require('ws');
++const game = require('./game');
++const createLeaderboard = require('./leaderboard');
++
++const PORT = process.env.PORT || 3000;
++const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 200;
++const board = createLeaderboard(process.env.DATA_DIR || path.join(__dirname, 'data'));
++const rooms = new Map();
++
++// Only these files are ever served.
++const pub = (f) => path.join(__dirname, 'public', f);
++const FILES = {
++  '/': [pub('index.html'), 'text/html; charset=utf-8'],
++  '/client.js': [pub('client.js'), 'text/javascript'],
++  '/three.min.js': [require.resolve('three/build/three.min.js'), 'text/javascript'],
++};
++
++const server = http.createServer((req, res) => {
++  const url = req.url.split('?')[0];
++  if (url === '/health') return res.end('ok');
++  if (url === '/api/leaderboard') {
++    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
++    return res.end(JSON.stringify(board.top()));
++  }
++  const entry = Object.hasOwn(FILES, url) && FILES[url];
++  if (!entry) { res.writeHead(404); return res.end('Not found'); }
++  res.writeHead(200, { 'content-type': entry[1], 'cache-control': 'no-cache' });
++  fs.createReadStream(entry[0]).pipe(res);
++});
++
++const send = (ws, msg) => { if (ws.readyState === 1) ws.send(JSON.stringify(msg)); };
++const broadcast = (room, msg) => room.players.forEach((p) => send(p.ws, msg));
++
++// One rider per player, in join order. When the number of players changes, seats close up
++// and everyone goes back to the middle of their new section.
++const owner = (room, seat) => room.players.find((p) => p.seat === seat);
++
++const letGo = (p) => { p.held = false; };
++
++function reseat(room) {
++  room.players.forEach((p, i) => { p.seat = i; p.held = false; p.target = null; });
++  room.state.phi = game.newState(room.players.length).phi;
++}
++
++function sendRoom(room) {
++  const seats = [0, 1, 2, 3].map((s) => (owner(room, s) || {}).name || null);
++  room.players.forEach((p) => send(p.ws, {
++    type: 'room', code: room.code, you: p.seat, seats, players: room.players.map((q) => q.name),
++  }));
++}
++
++function snapshot(room) {
++  const S = room.state;
++  const n = (v) => Math.round(v * 1000) / 1000;
++  return {
++    type: 'state', phase: room.phase, time: n(S.time), t: n(S.t), hits: S.hits,
++    x: n(S.x), z: n(S.z), a: n(S.a), p: n(S.p), r: n(S.r),
++    gas: S.gas.map(n), phi: S.phi.map(n), firing: S.firing,
++  };
++}
++
++function restart(room, phase) {
++  room.state = game.newState(room.players.length);
++  room.phase = phase;
++  room.players.forEach((p) => { letGo(p); p.target = null; });
++}
++
++function newCode() {
++  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
++  let code;
++  do code = Array.from({ length: 4 }, () => letters[Math.floor(Math.random() * letters.length)]).join('');
++  while (rooms.has(code));
++  return code;
++}
++
++const cleanName = (v) =>
++  (typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f<>]/g, '').trim().slice(0, 16) : '') || 'Gasser';
++
++const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 });
++
++wss.on('connection', (ws) => {
++  let room = null, player = null, budget = 120;
++  ws.alive = true;
++  ws.on('pong', () => { ws.alive = true; });
++  ws.on('error', () => {});
++  const refill = setInterval(() => { budget = 120; }, 1000);
++
++  function leave() {
++    if (!room) return;
++    room.players.splice(room.players.indexOf(player), 1);
++    if (!room.players.length) rooms.delete(room.code);
++    else { reseat(room); sendRoom(room); broadcast(room, snapshot(room)); }
++    room = player = null;
++  }
++
++  ws.on('message', (data) => {
++    if (--budget < 0) return;
++    let m;
++    try { m = JSON.parse(data); } catch { return; }
++    if (!m || typeof m !== 'object') return;
++
++    if (m.type === 'create' || m.type === 'join') {
++      leave();
++      let target;
++      if (m.type === 'create') {
++        if (rooms.size >= MAX_ROOMS) return send(ws, { type: 'error', message: 'Server is full. Try again soon.' });
++        target = { code: newCode(), players: [], state: game.newState(), phase: 'waiting' };
++        rooms.set(target.code, target);
++      } else {
++        target = rooms.get(String(m.code || '').toUpperCase());
++        if (!target) return send(ws, { type: 'error', message: 'No room with that code.' });
++        if (target.players.length >= 4) return send(ws, { type: 'error', message: 'That room already has 4 players.' });
++      }
++      room = target;
++      player = { ws, name: cleanName(m.name), seat: 0, held: false, target: null };
++      room.players.push(player);
++      reseat(room);
++      sendRoom(room);
++      broadcast(room, snapshot(room));
++    } else if (!room) {
++      return;
++    } else if (m.type === 'press') {
++      player.held = !!m.down;
++    } else if (m.type === 'slide') {
++      if (Number.isFinite(m.pos)) player.target = Math.max(0, Math.min(1, m.pos));
++    } else if (m.type === 'start' && room.phase === 'waiting' && room.players.length > 1) {
++      room.phase = 'running';
++      broadcast(room, snapshot(room));
++    } else if (m.type === 'restart') {
++      restart(room, 'waiting');
++      broadcast(room, snapshot(room));
++    } else if (m.type === 'leave') {
++      leave();
++    }
++  });
++
++  ws.on('close', () => { clearInterval(refill); leave(); });
++});
++
++const DT = 1 / 60;
++let last = Date.now(), acc = 0, ticks = 0;
++const loop = setInterval(() => {
++  const now = Date.now();
++  acc = Math.min(acc + (now - last) / 1000, 0.25);
++  last = now;
++  while (acc >= DT) {
++    acc -= DT;
++    ticks++;
++    for (const room of rooms.values()) {
++      const targets = [0, 1, 2, 3].map((s) => owner(room, s)?.target ?? null);
++      const moving = room.phase !== 'done' && game.move(room.state, targets, DT, room.players.length);
++      if (room.phase === 'running') {
++        const held = [0, 1, 2, 3].map((s) => !!owner(room, s)?.held);
++        if (game.step(room.state, held, DT)) {
++          room.phase = 'done';
++          room.state.firing.fill(false);
++          board.add({
++            team: room.players.map((p) => p.name),
++            time: Math.round(room.state.t * 10) / 10,
++            crashes: room.state.hits,
++            date: new Date().toISOString().slice(0, 10),
++          });
++          broadcast(room, snapshot(room));
++          broadcast(room, { type: 'finished' });
++        }
++      }
++      if (ticks % 2 === 0 && (moving || room.phase === 'running')) broadcast(room, snapshot(room));
++    }
++  }
++}, 1000 / 60);
++
++// Drop connections that have silently died.
++const heartbeat = setInterval(() => {
++  wss.clients.forEach((ws) => {
++    if (!ws.alive) return ws.terminate();
++    ws.alive = false;
++    ws.ping();
++  });
++}, 15000);
++
++process.on('SIGTERM', () => {
++  clearInterval(loop);
++  clearInterval(heartbeat);
++  wss.clients.forEach((ws) => ws.close(1001));
++  server.close(() => process.exit(0));
++  setTimeout(() => process.exit(0), 2000).unref();
++});
++
++server.listen(PORT, () => console.log(`Gas Raft Gang on http://localhost:${PORT}`));
+diff --git a/test/race.js b/test/race.js
+new file mode 100644
+index 0000000..5783e9c
+--- /dev/null
++++ b/test/race.js
+@@ -0,0 +1,102 @@
++// Starts the server, fills a room with four bots and checks a full race.
++const assert = require('assert');
++const { spawn } = require('child_process');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const WebSocket = require('ws');
++const game = require('../game');
++
++const PORT = 3999;
++const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'raft-'));
++const srv = spawn('node', [path.join(__dirname, '..', 'server.js')], {
++  env: { ...process.env, PORT, DATA_DIR: dir }, stdio: ['ignore', 'pipe', 'inherit'],
++});
++
++const bot = (name) => new Promise((resolve) => {
++  const ws = new WebSocket(`ws://localhost:${PORT}/ws`);
++  const b = { ws, name, seen: [], send: (m) => ws.send(JSON.stringify(m)) };
++  ws.on('message', (d) => { const m = JSON.parse(d); b.seen.push(m); b[m.type] = m; });
++  ws.on('open', () => resolve(b));
++});
++const until = async (fn, ms = 240000) => {
++  for (const end = Date.now() + ms; !fn();) {
++    assert(Date.now() < end, 'timed out');
++    await new Promise((r) => setTimeout(r, 20));
++  }
++};
++
++(async () => {
++  await new Promise((r) => srv.stdout.once('data', r));
++  const bots = [await bot('A')];
++  bots[0].send({ type: 'create', name: 'A' });
++  await until(() => bots[0].room);
++  const code = bots[0].room.code;
++  for (const n of ['B', 'C', 'D']) {
++    const b = await bot(n);
++    b.send({ type: 'join', code: code.toLowerCase(), name: n });
++    await until(() => b.room);
++    bots.push(b);
++  }
++  const extra = await bot('E');
++  extra.send({ type: 'join', code, name: 'E' });
++  await until(() => extra.error);
++  assert.match(extra.error.message, /4 players/);
++  await until(() => bots.every((b) => b.room.players.length === 4));
++
++  bots[1].send(null);
++  bots[1].ws.send('not json');
++  bots[0].send({ type: 'start' });
++  await until(() => bots[3].state.phase === 'running');
++
++  // A press only affects the sender's own rider.
++  bots[1].send({ type: 'press', down: true });
++  await until(() => bots[0].state.firing[1]);
++  assert.strictEqual(bots[0].state.firing[0], false);
++  bots[1].send({ type: 'press', down: false });
++
++  // Sliding moves only your own rider, within their quarter (seat 0 is mirrored).
++  bots[0].send({ type: 'slide', pos: -5 });
++  await until(() => bots[0].state.phi[0] === -1.23);
++  assert.strictEqual(bots[0].state.phi[2], Math.round(game.newState(4).phi[2] * 1000) / 1000);
++  bots[0].send({ type: 'slide', pos: 1 });
++  await until(() => bots[0].state.phi[0] === -0.34);
++  bots[0].send({ type: 'restart' });
++  await until(() => bots[0].state.phase === 'waiting' && bots[0].state.phi[0] === -0.785);
++  bots[0].send({ type: 'start' });
++  await until(() => bots[0].state.phase === 'running');
++
++  // Simple steering: back seats push and correct the heading; if the raft stops
++  // making progress (pinned on a rock), the front seats back it out.
++  let mark = 0, markZ = 0, backUntil = 0;
++  const held = [false, false, false, false];
++  const steer = setInterval(() => {
++    const s = bots[0].state;
++    const targetX = s.z > -30 ? 3 : s.z > -52 ? -4 : s.z > -75 ? -5 : 0;
++    const err = Math.max(-0.5, Math.min(0.5, (targetX - s.x) * 0.25)) - s.a;
++    if (s.t - mark > 4) {
++      if (markZ - s.z < 2) backUntil = s.t + 2.5;
++      mark = s.t; markZ = s.z;
++    }
++    const back = s.t < backUntil;
++    [!back && err > -0.1, !back && err < 0.1, back, back].forEach((down, seat) => {
++      if (down === held[seat]) return;
++      held[seat] = down;
++      bots[seat].send({ type: 'press', down });
++    });
++  }, 50);
++
++  await until(() => bots.every((b) => b.finished));
++  clearInterval(steer);
++  const end = bots[2].state;
++  assert.strictEqual(end.phase, 'done');
++  const rows = await (await fetch(`http://localhost:${PORT}/api/leaderboard`)).json();
++  assert.deepStrictEqual(rows[0].team, ['A', 'B', 'C', 'D']);
++  assert.strictEqual((await fetch(`http://localhost:${PORT}/../server.js`)).status, 404);
++
++  bots[3].ws.close();
++  await until(() => bots[0].room.players.length === 3);
++  await until(() => bots[0].state.phi[2] === Math.round(Math.PI * 1000) / 1000);
++  console.log(`PASS: 4 players finished in ${rows[0].time}s with ${rows[0].crashes} crashes`);
++  srv.kill(); process.exit(0);
++})().catch((e) => { console.error(e); srv.kill(); process.exit(1); });

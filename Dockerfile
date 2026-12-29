@@ -1,0 +1,11 @@
+FROM node:22-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY server.js game.js leaderboard.js ./
+COPY public ./public
+RUN mkdir data && chown node data
+USER node
+ENV NODE_ENV=production
+EXPOSE 3000
+CMD ["node", "server.js"]
